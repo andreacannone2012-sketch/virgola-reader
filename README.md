@@ -14,18 +14,20 @@ Lettore PDF self-hosted per PC e NAS, con priorità a nitidezza, zoom fluido, re
 
 ## Avvio rapido
 
-Richiede Docker Engine e Docker Compose v2.
+Richiede Docker Engine e Docker Compose v2. Il workflow GitHub Actions pubblica l'immagine su GHCR quando le modifiche arrivano su `main` (e quando viene creato un tag `v*`).
+
+Per ZimaOS basta usare questo Compose e creare prima la cartella persistente `data`:
 
 ```bash
-git clone https://github.com/andreacannone2012-sketch/virgola-reader.git
-cd virgola-reader
 mkdir -p data
-docker compose up -d --build
+docker compose up -d
 ```
 
-Aprire `http://IP-DEL-NAS:8787` dal PC.
+Aprire `http://IP-DEL-NAS:8787` dal PC. Per aggiornare l'immagine: `docker compose pull && docker compose up -d`.
 
-Per cambiare porta: `VIRGOLA_READER_PORT=8788 docker compose up -d --build`.
+Se il package GHCR resta privato, autenticare Docker sul NAS con un token GitHub che abbia permesso `read:packages` prima di avviare lo stack. In alternativa, rendere pubblico il package nelle impostazioni di GitHub Packages.
+
+Per cambiare porta: `VIRGOLA_READER_PORT=8788 docker compose up -d`.
 
 I PDF e SQLite vengono salvati in `./data`. Per un backup coerente, fermare prima il container: `docker compose down`, copiare `data`, poi riavviare.
 

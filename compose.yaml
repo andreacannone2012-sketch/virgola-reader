@@ -6,9 +6,9 @@ services:
     restart: unless-stopped
     environment:
       DATA_DIR: /data
-      MAX_UPLOAD_MB: ${MAX_UPLOAD_MB:-500}
+      MAX_UPLOAD_MB: "500"
     ports:
-      - "${VIRGOLA_READER_PORT:-8787}:8000"
+      - "8787:8000"
     volumes:
       - ./data:/data
     healthcheck:

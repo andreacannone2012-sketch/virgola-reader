@@ -1,0 +1,59 @@
+name: Virgola Reader checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "frontend/**"
+      - "backend/**"
+      - "Dockerfile"
+      - "compose.yaml"
+      - ".github/workflows/ci.yml"
+  pull_request:
+    paths:
+      - "frontend/**"
+      - "backend/**"
+      - "Dockerfile"
+      - "compose.yaml"
+      - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install --no-audit --no-fund
+      - run: npm run build
+
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r backend/requirements.txt pytest httpx
+      - run: python -m compileall -q backend/app
+      - run: PYTHONPATH=backend python -m pytest -q backend/tests
+      - name: Initialise an empty local database
+        env:
+          DATA_DIR: /tmp/virgola-reader-check
+        run: |
+          PYTHONPATH=backend python -c "from app.storage import initialize_database; initialize_database()"
+          PYTHONPATH=backend python -c "from app.main import app; print(app.title)"
+
+  docker-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the complete Docker image
+        run: docker build --tag virgola-reader:ci .

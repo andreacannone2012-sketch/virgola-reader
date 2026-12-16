@@ -1,0 +1,486 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { GlobalWorkerOptions, getDocument } from "pdfjs-dist";
+import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.mjs?url";
+import pdfRendererUrl from "pdfjs-dist/build/pdf.renderer.mjs?url";
+import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
+import PdfPage from "./components/PdfPage";
+import type { Annotation, Book, ReaderTool } from "./types";
+
+type AnnotationDraft = Omit<Annotation, "created_at" | "updated_at" | "origin_device_id" | "revision" | "deleted_at" | "deletion_scope" | "user_confirmed">;
+
+GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+GlobalWorkerOptions.rendererSrc = pdfRendererUrl;
+
+const formatSize = (bytes: number) => {
+  if (bytes < 1024 * 1024) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+
+export default function App() {
+  const [books, setBooks] = useState<Book[]>([]);
+  const [selectedBook, setSelectedBook] = useState<Book | null>(null);
+  const [pdf, setPdf] = useState<PDFDocumentProxy | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [annotations, setAnnotations] = useState<Annotation[]>([]);
+  const [readingStateLoaded, setReadingStateLoaded] = useState(false);
+  const [activePage, setActivePage] = useState(0);
+  const [layout, setLayout] = useState<"auto" | "single" | "double">("auto");
+  const [zoom, setZoom] = useState(1);
+  const [pageUnitWidth, setPageUnitWidth] = useState(595);
+  const [stageWidth, setStageWidth] = useState(900);
+  const [tool, setTool] = useState<ReaderTool>("hand");
+  const [inkColor, setInkColor] = useState("#25231f");
+  const [darkMode, setDarkMode] = useState(true);
+  const [searchText, setSearchText] = useState("");
+  const [status, setStatus] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [searchCount, setSearchCount] = useState<number | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
+  const pageInputRef = useRef<HTMLInputElement>(null);
+  const loadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
+
+  const refreshBooks = useCallback(async () => {
+    try {
+      const response = await fetch("/api/books");
+      if (!response.ok) throw new Error("Libreria non disponibile");
+      const data = (await response.json()) as Book[];
+      setBooks(data);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Errore di connessione al server");
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshBooks();
+  }, [refreshBooks]);
+
+  useEffect(() => {
+    const element = stageRef.current;
+    if (!element) return;
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width;
+      if (width) setStageWidth(width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [pdf]);
+
+  useEffect(() => {
+    if (!selectedBook) {
+      setPdf(null);
+      setNumPages(0);
+      setAnnotations([]);
+      setReadingStateLoaded(false);
+      return;
+    }
+
+    let disposed = false;
+    setLoading(true);
+    setStatus("");
+    setReadingStateLoaded(false);
+    setPdf(null);
+    setAnnotations([]);
+    setActivePage(0);
+    setZoom(1);
+
+    const task = getDocument({
+      url: `/api/books/${selectedBook.id}/file`,
+      cMapUrl: "/pdfjs/cmaps/",
+      cMapPacked: true,
+      standardFontDataUrl: "/pdfjs/standard_fonts/",
+      wasmUrl: "/pdfjs/wasm/",
+      iccUrl: "/pdfjs/iccs/",
+      useWorkerFetch: true,
+    });
+    loadingTaskRef.current = task;
+    task.promise.then(async (loadedPdf) => {
+      if (disposed) {
+        await task.destroy();
+        return;
+      }
+      setPdf(loadedPdf);
+      setNumPages(loadedPdf.numPages);
+      setLoading(false);
+      const firstPage = await loadedPdf.getPage(1);
+      if (!disposed) setPageUnitWidth(firstPage.getViewport({ scale: 1 }).width);
+    }).catch((error: unknown) => {
+      if (!disposed) {
+        setLoading(false);
+        setStatus(error instanceof Error ? error.message : "Impossibile aprire il PDF");
+      }
+    });
+
+    fetch(`/api/books/${selectedBook.id}/reading-state`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Impossibile caricare la posizione di lettura");
+        return await response.json() as { page_index: number; zoom: number; layout: "auto" | "single" | "double" };
+      })
+      .then((state) => {
+        if (!disposed) {
+          setLayout(state.layout);
+          setZoom(state.zoom);
+          setActivePage(state.layout === "double" && state.page_index > 0 && state.page_index % 2 === 0
+            ? state.page_index - 1
+            : state.page_index);
+          setReadingStateLoaded(true);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!disposed) {
+          setReadingStateLoaded(true);
+          setStatus(error instanceof Error ? error.message : "Errore nel caricamento della posizione di lettura");
+        }
+      });
+
+    fetch(`/api/books/${selectedBook.id}/annotations`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Impossibile caricare le annotazioni");
+        return (await response.json()) as Annotation[];
+      })
+      .then((items) => {
+        if (!disposed) setAnnotations(items);
+      })
+      .catch((error: unknown) => {
+        if (!disposed) setStatus(error instanceof Error ? error.message : "Errore nel caricamento delle annotazioni");
+      });
+
+    return () => {
+      disposed = true;
+      if (loadingTaskRef.current === task) loadingTaskRef.current = null;
+      void task.destroy();
+    };
+  }, [selectedBook?.id]);
+
+  useEffect(() => {
+    if (!selectedBook || !pdf || !readingStateLoaded) return;
+    const timeout = window.setTimeout(() => {
+      void fetch(`/api/books/${selectedBook.id}/reading-state`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_index: activePage, zoom, layout }),
+      }).catch((error: unknown) => {
+        console.warn("Posizione di lettura non salvata", error);
+      });
+    }, 350);
+    return () => window.clearTimeout(timeout);
+  }, [selectedBook?.id, pdf, readingStateLoaded, activePage, zoom, layout]);
+
+  const isDoubleLayout = layout === "double" || (layout === "auto" && stageWidth >= pageUnitWidth * 2 + 64);
+
+  const visiblePages = useMemo(() => {
+    if (!numPages) return [];
+    if (!isDoubleLayout || activePage === 0) return [activePage];
+    const first = activePage % 2 === 1 ? activePage : activePage - 1;
+    return [first, first + 1].filter((pageIndex) => pageIndex < numPages);
+  }, [activePage, isDoubleLayout, numPages]);
+
+  useEffect(() => {
+    if (isDoubleLayout && activePage > 0 && activePage % 2 === 0) {
+      setActivePage(activePage - 1);
+    }
+  }, [isDoubleLayout, activePage]);
+
+  const doubleSpread = isDoubleLayout && activePage > 0;
+  const canGoNext = isDoubleLayout
+    ? (activePage === 0 ? numPages > 1 : activePage + 2 < numPages)
+    : activePage < numPages - 1;
+  const fitScale = Math.min(
+    stageWidth / (pageUnitWidth * (doubleSpread ? 2 : 1) + (doubleSpread ? 28 : 0)),
+    1.7,
+  );
+  const renderScale = Math.max(0.25, fitScale * zoom);
+
+  const normalizePage = (pageIndex: number) => {
+    const bounded = Math.min(Math.max(0, pageIndex), Math.max(0, numPages - 1));
+    if (isDoubleLayout && bounded > 0) return bounded % 2 === 1 ? bounded : bounded - 1;
+    return bounded;
+  };
+
+  const goToPage = (pageIndex: number) => {
+    setActivePage(normalizePage(pageIndex));
+    stageRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const goNext = () => {
+    if (activePage === 0 && isDoubleLayout) goToPage(1);
+    else goToPage(activePage + (isDoubleLayout ? 2 : 1));
+  };
+
+  const goPrevious = () => {
+    if (isDoubleLayout && activePage <= 1) goToPage(0);
+    else goToPage(activePage - (isDoubleLayout ? 2 : 1));
+  };
+
+  const handleUpload = async (file?: File) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      setStatus("Scegli un file PDF.");
+      return;
+    }
+    setLoading(true);
+    setStatus("Importazione del libro…");
+    const formData = new FormData();
+    formData.append("file", file);
+    try {
+      const response = await fetch("/api/books", { method: "POST", body: formData });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail ?? "Importazione non riuscita");
+      await refreshBooks();
+      setStatus(result.duplicate ? "Questo PDF è già presente nella libreria." : "Libro aggiunto alla libreria.");
+      setSelectedBook(result as Book);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Importazione non riuscita");
+    } finally {
+      setLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const saveAnnotation = async (draft: AnnotationDraft) => {
+    if (!selectedBook) return;
+    try {
+      const response = await fetch(
+        `/api/books/${selectedBook.id}/annotations/${draft.id}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            page_index: draft.page_index,
+            kind: draft.kind,
+            payload: draft.payload,
+            style: draft.style,
+          }),
+        },
+      );
+      const saved = await response.json();
+      if (!response.ok) throw new Error(saved.detail ?? "Salvataggio annotazione non riuscito");
+      setAnnotations((current) => [...current.filter((item) => item.id !== saved.id), saved as Annotation]);
+      setStatus("Annotazione salvata");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Errore nel salvataggio");
+    }
+  };
+
+  const deleteAnnotation = async (annotationId: string) => {
+    if (!selectedBook) return;
+    try {
+      const response = await fetch(
+        `/api/books/${selectedBook.id}/annotations/${annotationId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error("Non è stato possibile rimuovere l'annotazione");
+      setAnnotations((current) => current.filter((item) => item.id !== annotationId));
+      setStatus("Annotazione rimossa da questo Reader. Il dato resta recuperabile nel registro locale.");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Errore durante l'eliminazione");
+    }
+  };
+
+  const searchCurrentPage = async () => {
+    if (!pdf || !searchText.trim()) {
+      setSearchCount(null);
+      return;
+    }
+    try {
+      const page = await pdf.getPage(activePage + 1);
+      const content = await page.getTextContent();
+      const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
+      const escaped = searchText.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const matches = text.match(new RegExp(escaped, "gi"));
+      setSearchCount(matches?.length ?? 0);
+    } catch {
+      setSearchCount(null);
+      setStatus("Ricerca non disponibile per questa pagina.");
+    }
+  };
+
+  const activePageLabel = visiblePages.length > 1
+    ? `${visiblePages[0] + 1}–${visiblePages[visiblePages.length - 1] + 1}`
+    : `${(visiblePages[0] ?? 0) + 1}`;
+
+  return (
+    <main className={darkMode ? "app-shell dark" : "app-shell light"}>
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-mark">v</div>
+          <div>
+            <strong>Virgola</strong>
+            <span>Reader</span>
+          </div>
+        </div>
+
+        <button className="library-add" onClick={() => fileInputRef.current?.click()} disabled={loading}>
+          <span className="plus">+</span> Aggiungi PDF
+        </button>
+        <input
+          ref={fileInputRef}
+          className="visually-hidden"
+          type="file"
+          accept="application/pdf,.pdf"
+          onChange={(event) => void handleUpload(event.target.files?.[0])}
+        />
+
+        <div className="sidebar-heading">
+          <span>LA TUA LIBRERIA</span>
+          <span className="book-count">{books.length}</span>
+        </div>
+        <div className="book-list">
+          {books.map((book) => (
+            <button
+              className={selectedBook?.id === book.id ? "book-item active" : "book-item"}
+              key={book.id}
+              onClick={() => setSelectedBook(book)}
+              title={book.original_name}
+            >
+              <span className="book-cover"><span>PDF</span></span>
+              <span className="book-meta">
+                <strong>{book.title}</strong>
+                <small>{formatSize(book.size_bytes)}</small>
+              </span>
+            </button>
+          ))}
+          {!books.length && <p className="empty-library">Qui compariranno i tuoi libri PDF.</p>}
+        </div>
+
+        <div className="sidebar-footer">
+          <span className="offline-indicator"><i /> Locale e offline</span>
+          <small>Nessun cloud · Nessuna sincronizzazione attiva</small>
+        </div>
+      </aside>
+
+      <section className="workspace">
+        <header className="topbar">
+          <div className="breadcrumbs">
+            <span>Libreria</span>
+            <span className="crumb-separator">/</span>
+            <strong>{selectedBook?.title ?? "Reader"}</strong>
+          </div>
+          <div className="topbar-actions">
+            <span className="local-label"><i /> Salvato in locale</span>
+            <button className="icon-button" title={darkMode ? "Modalità chiara" : "Modalità scura"} onClick={() => setDarkMode((value) => !value)}>
+              {darkMode ? "☼" : "◐"}
+            </button>
+          </div>
+        </header>
+
+        {!selectedBook && (
+          <section className="welcome">
+            <div className="welcome-mark">v</div>
+            <p className="eyebrow">IL TUO SPAZIO DI LETTURA</p>
+            <h1>I tuoi libri,<br /><em>senza distrazioni.</em></h1>
+            <p className="welcome-copy">Un lettore PDF locale, nitido e tranquillo. I tuoi file e le tue annotazioni restano sul tuo NAS.</p>
+            <button className="primary-button" onClick={() => fileInputRef.current?.click()}>
+              <span>+</span> Aggiungi il primo libro
+            </button>
+            <div className="welcome-footnote"><i /> Funziona anche senza connessione Internet</div>
+          </section>
+        )}
+
+        {selectedBook && (
+          <>
+            <div className="reader-toolbar">
+              <div className="tool-group">
+                <button className={tool === "hand" ? "tool active" : "tool"} onClick={() => setTool("hand")} title="Mano: navigazione">↖</button>
+                <button className={tool === "link" ? "tool active" : "tool"} onClick={() => setTool("link")} title="Link: apri collegamenti PDF">↗</button>
+                <button className={tool === "pen" ? "tool active" : "tool"} onClick={() => setTool("pen")} title="Penna">✎</button>
+                <button className={tool === "highlighter" ? "tool active" : "tool"} onClick={() => setTool("highlighter")} title="Evidenziatore">▰</button>
+                <button className={tool === "text" ? "tool active" : "tool"} onClick={() => setTool("text")} title="Testo">T</button>
+                <button className={tool === "eraser" ? "tool active" : "tool"} onClick={() => setTool("eraser")} title="Gomma">⌫</button>
+                <span className="toolbar-divider" />
+                <label className="color-picker" title="Colore penna">
+                  <input type="color" value={inkColor} onChange={(event) => setInkColor(event.target.value)} />
+                  <span style={{ background: inkColor }} />
+                </label>
+              </div>
+
+              <div className="tool-group right-tools">
+                <div className="search-box">
+                  <span>⌕</span>
+                  <input
+                    value={searchText}
+                    onChange={(event) => setSearchText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void searchCurrentPage();
+                    }}
+                    placeholder="Cerca in questa pagina"
+                    aria-label="Cerca nel testo della pagina corrente"
+                  />
+                  {searchCount !== null && <small>{searchCount}</small>}
+                </div>
+                <button className={layout === "auto" ? "layout-button active" : "layout-button"} onClick={() => setLayout("auto")} title="Layout automatico">A</button>
+                <button className={layout === "single" ? "layout-button active" : "layout-button"} onClick={() => setLayout("single")} title="Pagina singola">▯</button>
+                <button className={layout === "double" ? "layout-button active" : "layout-button"} onClick={() => { setLayout("double"); setActivePage((page) => page === 0 ? 0 : page % 2 === 1 ? page : page - 1); }} title="Doppia pagina">▯▯</button>
+              </div>
+            </div>
+
+            <div className="reader-main">
+              <div className="page-nav">
+                <button onClick={goPrevious} disabled={activePage <= 0} title="Pagina precedente">‹</button>
+                <input
+                  ref={pageInputRef}
+                  type="number"
+                  min={1}
+                  max={numPages || 1}
+                  value={visiblePages.length ? visiblePages[0] + 1 : 1}
+                  onChange={(event) => {
+                    const value = Number(event.target.value);
+                    if (value >= 1 && value <= numPages) goToPage(value - 1);
+                  }}
+                  aria-label="Numero pagina"
+                />
+                <span>/ {numPages || "—"}</span>
+                <button onClick={goNext} disabled={!numPages || !canGoNext} title="Pagina successiva">›</button>
+              </div>
+
+              <div
+                className="reader-stage"
+                ref={stageRef}
+                onWheel={(event) => {
+                  if (!event.ctrlKey && !event.metaKey) return;
+                  event.preventDefault();
+                  const factor = Math.exp(-event.deltaY * 0.002);
+                  setZoom((current) => Math.min(4, Math.max(0.4, current * factor)));
+                }}
+              >
+                {loading && <div className="stage-message"><span className="spinner" /> Apertura del libro…</div>}
+                {pdf && (
+                  <div className={doubleSpread ? "page-spread double" : "page-spread"}>
+                    {visiblePages.map((pageIndex) => (
+                      <PdfPage
+                        key={`${selectedBook.id}-${pageIndex}`}
+                        document={pdf}
+                        bookId={selectedBook.id}
+                        pageIndex={pageIndex}
+                        zoom={renderScale}
+                        annotations={annotations}
+                        tool={tool}
+                        inkColor={inkColor}
+                        onCreate={(annotation) => void saveAnnotation(annotation)}
+                        onDelete={(annotationId) => void deleteAnnotation(annotationId)}
+                        onNavigate={goToPage}
+                      />
+                    ))}
+                  </div>
+                )}
+                {!loading && !pdf && <div className="stage-message">Il PDF non è disponibile.</div>}
+              </div>
+
+              <footer className="reader-footer">
+                <span>Pagina {activePageLabel} di {numPages}</span>
+                <div className="zoom-controls">
+                  <button onClick={() => setZoom((value) => Math.max(0.4, Number((value - 0.1).toFixed(2))))} title="Riduci zoom">−</button>
+                  <button className="zoom-value" onClick={() => setZoom(1)} title="Adatta alla pagina">{Math.round(zoom * 100)}%</button>
+                  <button onClick={() => setZoom((value) => Math.min(4, Number((value + 0.1).toFixed(2))))} title="Aumenta zoom">+</button>
+                </div>
+                <span>{tool === "hand" ? "Mano" : tool === "link" ? "Collegamenti PDF" : "Strumento: " + tool}</span>
+              </footer>
+            </div>
+          </>
+        )}
+
+        {status && <div className="status-toast" role="status">{status}</div>}
+      </section>
+    </main>
+  );
+}

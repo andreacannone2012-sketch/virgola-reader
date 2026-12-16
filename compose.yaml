@@ -1,8 +1,7 @@
 services:
   virgola-reader:
-    build:
-      context: .
-      dockerfile: Dockerfile
+    image: ghcr.io/andreacannone2012-sketch/virgola-reader:latest
+    pull_policy: always
     container_name: virgola-reader
     restart: unless-stopped
     environment:

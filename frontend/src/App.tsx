@@ -32,6 +32,11 @@ export default function App() {
   const [stageWidth, setStageWidth] = useState(900);
   const [stageHeight, setStageHeight] = useState(640);
   const [libraryOpen, setLibraryOpen] = useState(true);
+  const [chromeVisible, setChromeVisible] = useState(true);
+  const [turnDirection, setTurnDirection] = useState<"next" | "previous">("next");
+  const [pendingSaves, setPendingSaves] = useState(0);
+  const [saveError, setSaveError] = useState("");
+  const chromeTimerRef = useRef<number | null>(null);
   const pendingAnnotationIdsRef = useRef(new Set<string>());
   const pendingDeletionIdsRef = useRef(new Set<string>());
   const annotationsLoadedRef = useRef(false);
@@ -50,6 +55,38 @@ export default function App() {
   const stageRef = useRef<HTMLDivElement>(null);
   const pageInputRef = useRef<HTMLInputElement>(null);
   const loadingTaskRef = useRef<PDFDocumentLoadingTask | null>(null);
+
+  const revealChrome = useCallback(() => {
+    setChromeVisible(true);
+    if (chromeTimerRef.current !== null) {
+      window.clearTimeout(chromeTimerRef.current);
+      chromeTimerRef.current = null;
+    }
+    if (selectedBook && tool === "hand") {
+      chromeTimerRef.current = window.setTimeout(() => {
+        setChromeVisible(false);
+        chromeTimerRef.current = null;
+      }, 2800);
+    }
+  }, [selectedBook?.id, tool]);
+
+  useEffect(() => {
+    if (!selectedBook || tool !== "hand") {
+      setChromeVisible(true);
+      if (chromeTimerRef.current !== null) {
+        window.clearTimeout(chromeTimerRef.current);
+        chromeTimerRef.current = null;
+      }
+      return;
+    }
+    revealChrome();
+    return () => {
+      if (chromeTimerRef.current !== null) {
+        window.clearTimeout(chromeTimerRef.current);
+        chromeTimerRef.current = null;
+      }
+    };
+  }, [selectedBook?.id, tool, revealChrome]);
 
   const refreshBooks = useCallback(async () => {
     try {
@@ -231,8 +268,11 @@ export default function App() {
   };
 
   const goToPage = (pageIndex: number) => {
-    setActivePage(normalizePage(pageIndex));
+    const nextPage = normalizePage(pageIndex);
+    setTurnDirection(nextPage >= activePage ? "next" : "previous");
+    setActivePage(nextPage);
     stageRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+    revealChrome();
   };
 
   const goNext = () => {
@@ -289,6 +329,7 @@ export default function App() {
     pendingAnnotationIdsRef.current.add(draft.id);
     pendingDeletionIdsRef.current.delete(draft.id);
     setAnnotations((current) => [...current.filter((item) => item.id !== draft.id), optimistic]);
+    setPendingSaves((count) => count + 1);
 
     try {
       const response = await fetch(
@@ -311,9 +352,13 @@ export default function App() {
       if (!pendingDeletionIdsRef.current.has(saved.id)) {
         setAnnotations((current) => [...current.filter((item) => item.id !== saved.id), saved]);
       }
+      setSaveError("");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Errore nel salvataggio";
-      setStatus(`Annotazione ancora visibile, ma non salvata sul NAS: ${message}`);
+      setSaveError(message);
+      setStatus(`Annotazione visibile ma non salvata sul NAS: ${message}`);
+    } finally {
+      setPendingSaves((count) => Math.max(0, count - 1));
     }
   };
 
@@ -323,6 +368,7 @@ export default function App() {
     // L'oggetto scompare sotto la gomma subito, senza attendere la risposta HTTP.
     pendingDeletionIdsRef.current.add(annotationId);
     setAnnotations((current) => current.filter((item) => item.id !== annotationId));
+    setPendingSaves((count) => count + 1);
     try {
       const response = await fetch(
         `/api/books/${selectedBook.id}/annotations/${annotationId}`,
@@ -330,6 +376,7 @@ export default function App() {
       );
       const result = await response.json();
       if (!response.ok) throw new Error(result.detail ?? "Non è stato possibile rimuovere l'annotazione");
+      setSaveError("");
     } catch (error) {
       pendingDeletionIdsRef.current.delete(annotationId);
       if (previous) {
@@ -338,7 +385,10 @@ export default function App() {
           : [...current, previous]);
       }
       const message = error instanceof Error ? error.message : "Errore durante l'eliminazione";
+      setSaveError(message);
       setStatus(`Eliminazione non riuscita: ${message}`);
+    } finally {
+      setPendingSaves((count) => Math.max(0, count - 1));
     }
   };
 
@@ -410,7 +460,11 @@ export default function App() {
       darkMode ? "dark" : "light",
       selectedBook ? "reading" : "",
       selectedBook && !libraryOpen ? "library-hidden" : "",
-    ].filter(Boolean).join(" ")}>
+      selectedBook && !chromeVisible ? "chrome-hidden" : "",
+    ].filter(Boolean).join(" ")}
+      onPointerMove={revealChrome}
+      onPointerDown={revealChrome}
+      onKeyDown={revealChrome}>
       <aside className="sidebar">
         <div className="brand">
           <img className="brand-mark" src="/brand/virgola-mark.svg" alt="" />
@@ -464,7 +518,15 @@ export default function App() {
             </div>
           </div>
           <div className="topbar-actions">
-            <span className="local-label"><i /><span>Salvato in locale</span></span>
+            <span
+              className={`local-label ${saveError ? "save-error" : pendingSaves > 0 ? "save-pending" : "save-ok"}`}
+              title={saveError || (pendingSaves > 0 ? "Salvataggio delle annotazioni sul NAS" : "Tutte le modifiche sono state salvate")}
+              role="status"
+              aria-live="polite"
+            >
+              <i />
+              <span>{saveError ? "Da salvare" : pendingSaves > 0 ? "Salvataggio…" : "Salvato"}</span>
+            </span>
             <button className="icon-button theme-toggle"
               title={darkMode ? "Attiva modalità chiara" : "Attiva modalità scura"}
               aria-label={darkMode ? "Attiva modalità chiara" : "Attiva modalità scura"}
@@ -552,16 +614,6 @@ export default function App() {
             </div>
 
             <div className="reader-main">
-              <div className="page-nav">
-                <button onClick={goPrevious} disabled={activePage <= 0} title="Pagina precedente" aria-label="Pagina precedente"><Icon name="chevronLeft" size={19} /></button>
-                <input ref={pageInputRef} type="number" min={1} max={numPages || 1}
-                  value={visiblePages.length ? visiblePages[0] + 1 : 1}
-                  onChange={(event) => { const value = Number(event.target.value); if (value >= 1 && value <= numPages) goToPage(value - 1); }}
-                  aria-label="Numero pagina" />
-                <span>/ {numPages || "—"}</span>
-                <button onClick={goNext} disabled={!numPages || !canGoNext} title="Pagina successiva" aria-label="Pagina successiva"><Icon name="chevronRight" size={19} /></button>
-              </div>
-
               <div className="reader-stage" ref={stageRef}
                 onWheel={(event) => {
                   if (!event.ctrlKey && !event.metaKey) return;
@@ -571,7 +623,10 @@ export default function App() {
                 }}>
                 {loading && <div className="stage-message"><span className="spinner" /> Apertura del libro…</div>}
                 {pdf && (
-                  <div className={doubleSpread ? "page-spread double" : "page-spread"}>
+                  <div
+                    key={`${selectedBook.id}-${visiblePages.join("-")}`}
+                    className={`page-spread ${doubleSpread ? "double" : "single"} turn-${turnDirection}`}
+                  >
                     {visiblePages.map((pageIndex) => (
                       <PdfPage key={`${selectedBook.id}-${pageIndex}`} document={pdf} bookId={selectedBook.id}
                         pageIndex={pageIndex} zoom={renderScale} annotations={annotations} tool={tool} inkColor={inkColor}
@@ -585,17 +640,37 @@ export default function App() {
                   </div>
                 )}
                 {!loading && !pdf && <div className="stage-message">Il PDF non è disponibile.</div>}
-              </div>
 
-              <footer className="reader-footer">
-                <span>Pagina {activePageLabel} di {numPages}</span>
-                <div className="zoom-controls">
-                  <button onClick={() => setZoom((value) => Math.max(0.4, Number((value - 0.1).toFixed(2))))} title="Riduci zoom" aria-label="Riduci zoom"><Icon name="zoomOut" size={18} /></button>
-                  <button className="zoom-value" onClick={() => setZoom(1)} title="Adatta alla pagina">{Math.round(renderScale * 100)}%</button>
-                  <button onClick={() => setZoom((value) => Math.min(4, Number((value + 0.1).toFixed(2))))} title="Aumenta zoom" aria-label="Aumenta zoom"><Icon name="zoomIn" size={18} /></button>
-                </div>
-                <span>{tool === "hand" ? "Mano" : tool === "link" ? "Collegamenti PDF" : "Strumento: " + tool}</span>
-              </footer>
+                <footer className="reader-footer" aria-label="Navigazione del libro">
+                  <div className="footer-pages">
+                    <button onClick={goPrevious} disabled={activePage <= 0} title="Pagina precedente" aria-label="Pagina precedente">
+                      <Icon name="chevronLeft" size={19} />
+                    </button>
+                    <input
+                      ref={pageInputRef}
+                      type="number"
+                      min={1}
+                      max={numPages || 1}
+                      value={visiblePages.length ? visiblePages[0] + 1 : 1}
+                      onChange={(event) => {
+                        const value = Number(event.target.value);
+                        if (value >= 1 && value <= numPages) goToPage(value - 1);
+                      }}
+                      aria-label="Numero pagina"
+                    />
+                    <span className="footer-total">di {numPages || "—"}</span>
+                    <button onClick={goNext} disabled={!numPages || !canGoNext} title="Pagina successiva" aria-label="Pagina successiva">
+                      <Icon name="chevronRight" size={19} />
+                    </button>
+                  </div>
+                  <span className="footer-divider" />
+                  <div className="zoom-controls">
+                    <button onClick={() => setZoom((value) => Math.max(0.4, Number((value - 0.1).toFixed(2))))} title="Riduci zoom" aria-label="Riduci zoom"><Icon name="zoomOut" size={18} /></button>
+                    <button className="zoom-value" onClick={() => setZoom(1)} title="Adatta alla pagina">{Math.round(renderScale * 100)}%</button>
+                    <button onClick={() => setZoom((value) => Math.min(4, Number((value + 0.1).toFixed(2))))} title="Aumenta zoom" aria-label="Aumenta zoom"><Icon name="zoomIn" size={18} /></button>
+                  </div>
+                </footer>
+              </div>
             </div>
           </>
         )}

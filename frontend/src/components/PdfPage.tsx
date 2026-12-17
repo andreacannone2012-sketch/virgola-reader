@@ -70,37 +70,67 @@ function drawPath(
   height: number,
 ) {
   if (!points.length) return;
+  const first = points[0];
+  const startX = first.x * width;
+  const startY = first.y * height;
   context.beginPath();
-  context.moveTo(points[0].x * width, points[0].y * height);
+  context.moveTo(startX, startY);
+
   if (points.length === 1) {
-    context.lineTo(points[0].x * width + 0.1, points[0].y * height + 0.1);
+    context.lineTo(startX + 0.01, startY + 0.01);
+  } else if (points.length === 2) {
+    context.lineTo(points[1].x * width, points[1].y * height);
   } else {
-    for (let index = 1; index < points.length; index += 1) {
-      context.lineTo(points[index].x * width, points[index].y * height);
+    // Smooth the raw pointer samples into a continuous quadratic path.
+    for (let index = 1; index < points.length - 1; index += 1) {
+      const current = points[index];
+      const next = points[index + 1];
+      const middleX = (current.x + next.x) * width / 2;
+      const middleY = (current.y + next.y) * height / 2;
+      context.quadraticCurveTo(current.x * width, current.y * height, middleX, middleY);
     }
+    const last = points[points.length - 1];
+    context.lineTo(last.x * width, last.y * height);
   }
   context.stroke();
 }
 
-function distanceToSegment(point: NormalizedPoint, start: NormalizedPoint, end: NormalizedPoint) {
-  const dx = end.x - start.x;
-  const dy = end.y - start.y;
+function distanceToSegmentPixels(
+  point: NormalizedPoint,
+  start: NormalizedPoint,
+  end: NormalizedPoint,
+  size: PageSize,
+) {
+  const px = point.x * size.width;
+  const py = point.y * size.height;
+  const ax = start.x * size.width;
+  const ay = start.y * size.height;
+  const bx = end.x * size.width;
+  const by = end.y * size.height;
+  const dx = bx - ax;
+  const dy = by - ay;
   const lengthSquared = dx * dx + dy * dy;
-  if (lengthSquared === 0) return Math.hypot(point.x - start.x, point.y - start.y);
-  const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
-  return Math.hypot(point.x - (start.x + t * dx), point.y - (start.y + t * dy));
+  if (lengthSquared === 0) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lengthSquared));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
 
-function annotationTouchesPoint(annotation: Annotation, point: NormalizedPoint) {
+function annotationTouchesPoint(annotation: Annotation, point: NormalizedPoint, size: PageSize) {
+  const x = Number(annotation.payload.x ?? 0) * size.width;
+  const y = Number(annotation.payload.y ?? 0) * size.height;
   if (annotation.kind === "text") {
-    return Math.hypot(Number(annotation.payload.x ?? 0) - point.x, Number(annotation.payload.y ?? 0) - point.y) < 0.055;
+    return Math.hypot(x - point.x * size.width, y - point.y * size.height) < 26;
   }
   const raw = annotation.payload.points;
   if (!Array.isArray(raw) || raw.length === 0) return false;
   const points = raw as NormalizedPoint[];
-  if (points.length === 1) return Math.hypot(points[0].x - point.x, points[0].y - point.y) < 0.025;
+  const lineWidth = Number(annotation.style.width ?? 3) * size.width / 700;
+  const radius = Math.max(13, lineWidth / 2 + 9);
+  if (points.length === 1) {
+    return Math.hypot((points[0].x - point.x) * size.width, (points[0].y - point.y) * size.height) < radius;
+  }
   for (let index = 1; index < points.length; index += 1) {
-    if (distanceToSegment(point, points[index - 1], points[index]) < 0.018) return true;
+    if (distanceToSegmentPixels(point, points[index - 1], points[index], size) < radius) return true;
   }
   return false;
 }
@@ -413,20 +443,28 @@ export default function PdfPage({
     }
   };
 
-  const normalizedPoint = (event: ReactPointerEvent<HTMLCanvasElement>): NormalizedPoint => {
-    const rect = event.currentTarget.getBoundingClientRect();
+  const pointFromPointer = (
+    canvas: HTMLCanvasElement,
+    clientX: number,
+    clientY: number,
+    pressure: number,
+  ): NormalizedPoint => {
+    const rect = canvas.getBoundingClientRect();
     return {
-      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
-      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height)),
-      pressure: event.pressure,
+      x: Math.min(1, Math.max(0, (clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (clientY - rect.top) / rect.height)),
+      pressure: pressure > 0 ? pressure : 0.5,
     };
   };
+
+  const normalizedPoint = (event: ReactPointerEvent<HTMLCanvasElement>): NormalizedPoint =>
+    pointFromPointer(event.currentTarget, event.clientX, event.clientY, event.pressure);
 
   const eraseAt = (point: NormalizedPoint) => {
     for (const annotation of annotations) {
       if (annotation.page_index !== pageIndex) continue;
       if (erasedIdsRef.current.has(annotation.id)) continue;
-      if (annotationTouchesPoint(annotation, point)) {
+      if (pageSize && annotationTouchesPoint(annotation, point, pageSize)) {
         erasedIdsRef.current.add(annotation.id);
         onDelete(annotation.id);
       }
@@ -436,17 +474,18 @@ export default function PdfPage({
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (tool === "hand" || tool === "link" || !pageSize) return;
     event.preventDefault();
-    event.currentTarget.setPointerCapture(event.pointerId);
     const point = normalizedPoint(event);
+
+    if (tool === "text") {
+      onRequestText(pageIndex, point);
+      return;
+    }
+
+    event.currentTarget.setPointerCapture(event.pointerId);
 
     if (tool === "eraser") {
       erasedIdsRef.current.clear();
       eraseAt(point);
-      return;
-    }
-
-    if (tool === "text") {
-      onRequestText(pageIndex, point);
       return;
     }
 
@@ -459,21 +498,49 @@ export default function PdfPage({
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    const coalesced = event.nativeEvent.getCoalescedEvents?.();
+    const samples = coalesced?.length ? coalesced : [event.nativeEvent];
+
     if (tool === "eraser") {
-      eraseAt(normalizedPoint(event));
+      for (const sample of samples) {
+        eraseAt(pointFromPointer(event.currentTarget, sample.clientX, sample.clientY, sample.pressure));
+      }
+      return;
+    }
+
+    const draft = draftRef.current;
+    if (!draft) return;
+    for (const sample of samples) {
+      const point = pointFromPointer(event.currentTarget, sample.clientX, sample.clientY, sample.pressure);
+      const previous = draft.points[draft.points.length - 1];
+      if (!previous || Math.hypot(point.x - previous.x, point.y - previous.y) > 0.00025) {
+        draft.points.push(point);
+      }
+    }
+    redrawAnnotations();
+  };
+
+  const cancelStroke = () => {
+    erasedIdsRef.current.clear();
+    if (!draftRef.current) return;
+    draftRef.current = null;
+    redrawAnnotations();
+  };
+
+  const finishStroke = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (tool === "eraser") {
+      erasedIdsRef.current.clear();
       return;
     }
     const draft = draftRef.current;
     if (!draft) return;
-    draft.points.push(normalizedPoint(event));
-    redrawAnnotations();
-  };
-
-  const finishStroke = () => {
-    if (tool === "eraser") erasedIdsRef.current.clear();
-    const draft = draftRef.current;
-    if (!draft) return;
+    const finalPoint = normalizedPoint(event);
+    const previous = draft.points[draft.points.length - 1];
+    if (!previous || Math.hypot(finalPoint.x - previous.x, finalPoint.y - previous.y) > 0.00025) {
+      draft.points.push(finalPoint);
+    }
     draftRef.current = null;
+    // Do not clear the live raster here: the parent immediately adopts this stroke optimistically.
     onCreate({
       id: crypto.randomUUID(),
       book_id: bookId,
@@ -517,8 +584,7 @@ export default function PdfPage({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={finishStroke}
-          onPointerCancel={finishStroke}
-          onLostPointerCapture={finishStroke}
+          onPointerCancel={cancelStroke}
         />
       )}
       {!pageSize && <div className="page-loading"><span className="spinner" /> Rendering pagina {pageIndex + 1}…</div>}

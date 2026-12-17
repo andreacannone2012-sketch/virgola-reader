@@ -127,6 +127,7 @@ export default function PdfPage({
   const draftRef = useRef<DraftStroke | null>(null);
   const [page, setPage] = useState<PDFPageProxy | null>(null);
   const [pageSize, setPageSize] = useState<PageSize | null>(null);
+  const [rasterRevision, setRasterRevision] = useState(0);
   const [pdfLinks, setPdfLinks] = useState<PdfLink[]>([]);
 
   useEffect(() => {
@@ -191,6 +192,7 @@ export default function PdfPage({
         targetContext.imageSmoothingQuality = "high";
         targetContext.drawImage(source, 0, 0);
       }
+      setRasterRevision((revision) => revision + 1);
       setPageSize({ width: viewport.width, height: viewport.height });
     };
 
@@ -315,7 +317,9 @@ export default function PdfPage({
     context.setTransform(ratioX, 0, 0, ratioY, 0, 0);
     context.clearRect(0, 0, pageSize.width, pageSize.height);
 
+    // A page may render only its own annotations; never project or erase marks from other pages.
     for (const annotation of annotations) {
+      if (annotation.page_index !== pageIndex) continue;
       if (annotation.kind === "text") {
         const text = String(annotation.payload.text ?? "");
         const x = Number(annotation.payload.x ?? 0) * pageSize.width;
@@ -352,7 +356,7 @@ export default function PdfPage({
       drawPath(context, draft.points, pageSize.width, pageSize.height);
       context.restore();
     }
-  }, [annotations, inkColor, pageSize]);
+  }, [annotations, inkColor, pageSize, pageIndex, rasterRevision]);
 
   useEffect(() => {
     redrawAnnotations();
@@ -420,6 +424,7 @@ export default function PdfPage({
 
   const eraseAt = (point: NormalizedPoint) => {
     for (const annotation of annotations) {
+      if (annotation.page_index !== pageIndex) continue;
       if (erasedIdsRef.current.has(annotation.id)) continue;
       if (annotationTouchesPoint(annotation, point)) {
         erasedIdsRef.current.add(annotation.id);
@@ -479,7 +484,6 @@ export default function PdfPage({
         ? { color: "#f2cd55", width: 18, opacity: 0.3 }
         : { color: inkColor, width: 3, opacity: 1 },
     });
-    redrawAnnotations();
   };
 
   const pageAnnotations = annotations.filter((annotation) => annotation.page_index === pageIndex);

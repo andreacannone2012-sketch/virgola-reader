@@ -28,7 +28,13 @@ export default function App() {
   const [layout, setLayout] = useState<"auto" | "single" | "double">("auto");
   const [zoom, setZoom] = useState(1);
   const [pageUnitWidth, setPageUnitWidth] = useState(595);
+  const [pageUnitHeight, setPageUnitHeight] = useState(842);
   const [stageWidth, setStageWidth] = useState(900);
+  const [stageHeight, setStageHeight] = useState(640);
+  const [libraryOpen, setLibraryOpen] = useState(true);
+  const pendingAnnotationIdsRef = useRef(new Set<string>());
+  const pendingDeletionIdsRef = useRef(new Set<string>());
+  const annotationsLoadedRef = useRef(false);
   const [tool, setTool] = useState<ReaderTool>("hand");
   const [inkColor, setInkColor] = useState("#25231f");
   const [darkMode, setDarkMode] = useState(true);
@@ -64,8 +70,10 @@ export default function App() {
     const element = stageRef.current;
     if (!element) return;
     const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width;
-      if (width) setStageWidth(width);
+      const rect = entries[0]?.contentRect;
+      if (!rect) return;
+      if (rect.width) setStageWidth(rect.width);
+      if (rect.height) setStageHeight(rect.height);
     });
     observer.observe(element);
     return () => observer.disconnect();
@@ -86,6 +94,9 @@ export default function App() {
     setReadingStateLoaded(false);
     setPdf(null);
     setAnnotations([]);
+    pendingAnnotationIdsRef.current.clear();
+    pendingDeletionIdsRef.current.clear();
+    annotationsLoadedRef.current = false;
     setActivePage(0);
     setZoom(1);
 
@@ -108,7 +119,11 @@ export default function App() {
       setNumPages(loadedPdf.numPages);
       setLoading(false);
       const firstPage = await loadedPdf.getPage(1);
-      if (!disposed) setPageUnitWidth(firstPage.getViewport({ scale: 1 }).width);
+      if (!disposed) {
+        const baseViewport = firstPage.getViewport({ scale: 1 });
+        setPageUnitWidth(baseViewport.width);
+        setPageUnitHeight(baseViewport.height);
+      }
     }).catch((error: unknown) => {
       if (!disposed) {
         setLoading(false);
@@ -144,7 +159,20 @@ export default function App() {
         return (await response.json()) as Annotation[];
       })
       .then((items) => {
-        if (!disposed) setAnnotations(items);
+        if (!disposed) {
+          setAnnotations((current) => {
+            const serverItems = items.filter((item) => !pendingDeletionIdsRef.current.has(item.id));
+            const serverIds = new Set(serverItems.map((item) => item.id));
+            const pendingLocal = current.filter((item) =>
+              pendingAnnotationIdsRef.current.has(item.id) &&
+              !pendingDeletionIdsRef.current.has(item.id) &&
+              !serverIds.has(item.id)
+            );
+            return [...serverItems, ...pendingLocal];
+          });
+          annotationsLoadedRef.current = true;
+          pendingAnnotationIdsRef.current.clear();
+        }
       })
       .catch((error: unknown) => {
         if (!disposed) setStatus(error instanceof Error ? error.message : "Errore nel caricamento delle annotazioni");
@@ -190,10 +218,10 @@ export default function App() {
   const canGoNext = isDoubleLayout
     ? (activePage === 0 ? numPages > 1 : activePage + 2 < numPages)
     : activePage < numPages - 1;
-  const fitScale = Math.min(
-    stageWidth / (pageUnitWidth * (doubleSpread ? 2 : 1) + (doubleSpread ? 28 : 0)),
-    1.7,
-  );
+  const spreadWidth = pageUnitWidth * (doubleSpread ? 2 : 1) + (doubleSpread ? 16 : 0);
+  const widthFit = (stageWidth - 28) / spreadWidth;
+  const heightFit = (stageHeight - 24) / pageUnitHeight;
+  const fitScale = Math.min(widthFit, heightFit, 1.7);
   const renderScale = Math.max(0.25, fitScale * zoom);
 
   const normalizePage = (pageIndex: number) => {
@@ -233,6 +261,7 @@ export default function App() {
       if (!response.ok) throw new Error(result.detail ?? "Importazione non riuscita");
       await refreshBooks();
       setStatus(result.duplicate ? "Questo PDF è già presente nella libreria." : "Libro aggiunto alla libreria.");
+      setLibraryOpen(false);
       setSelectedBook(result as Book);
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "Importazione non riuscita");
@@ -244,6 +273,23 @@ export default function App() {
 
   const saveAnnotation = async (draft: AnnotationDraft) => {
     if (!selectedBook) return;
+    const timestamp = new Date().toISOString();
+    const optimistic: Annotation = {
+      ...draft,
+      created_at: timestamp,
+      updated_at: timestamp,
+      origin_device_id: "pending-local",
+      revision: 0,
+      deleted_at: null,
+      deletion_scope: "device_only",
+      user_confirmed: false,
+    };
+
+    // Disegno e testo compaiono subito: non devono sparire mentre il NAS risponde.
+    pendingAnnotationIdsRef.current.add(draft.id);
+    pendingDeletionIdsRef.current.delete(draft.id);
+    setAnnotations((current) => [...current.filter((item) => item.id !== draft.id), optimistic]);
+
     try {
       const response = await fetch(
         `/api/books/${selectedBook.id}/annotations/${draft.id}`,
@@ -258,27 +304,41 @@ export default function App() {
           }),
         },
       );
-      const saved = await response.json();
-      if (!response.ok) throw new Error(saved.detail ?? "Salvataggio annotazione non riuscito");
-      setAnnotations((current) => [...current.filter((item) => item.id !== saved.id), saved as Annotation]);
-      setStatus("Annotazione salvata");
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail ?? "Salvataggio annotazione non riuscito");
+      const saved = result as Annotation;
+      if (annotationsLoadedRef.current) pendingAnnotationIdsRef.current.delete(saved.id);
+      if (!pendingDeletionIdsRef.current.has(saved.id)) {
+        setAnnotations((current) => [...current.filter((item) => item.id !== saved.id), saved]);
+      }
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Errore nel salvataggio");
+      const message = error instanceof Error ? error.message : "Errore nel salvataggio";
+      setStatus(`Annotazione ancora visibile, ma non salvata sul NAS: ${message}`);
     }
   };
 
   const deleteAnnotation = async (annotationId: string) => {
     if (!selectedBook) return;
+    const previous = annotations.find((item) => item.id === annotationId);
+    // L'oggetto scompare sotto la gomma subito, senza attendere la risposta HTTP.
+    pendingDeletionIdsRef.current.add(annotationId);
+    setAnnotations((current) => current.filter((item) => item.id !== annotationId));
     try {
       const response = await fetch(
         `/api/books/${selectedBook.id}/annotations/${annotationId}`,
         { method: "DELETE" },
       );
-      if (!response.ok) throw new Error("Non è stato possibile rimuovere l'annotazione");
-      setAnnotations((current) => current.filter((item) => item.id !== annotationId));
-      setStatus("Annotazione rimossa da questo Reader. Il dato resta recuperabile nel registro locale.");
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail ?? "Non è stato possibile rimuovere l'annotazione");
     } catch (error) {
-      setStatus(error instanceof Error ? error.message : "Errore durante l'eliminazione");
+      pendingDeletionIdsRef.current.delete(annotationId);
+      if (previous) {
+        setAnnotations((current) => current.some((item) => item.id === annotationId)
+          ? current
+          : [...current, previous]);
+      }
+      const message = error instanceof Error ? error.message : "Errore durante l'eliminazione";
+      setStatus(`Eliminazione non riuscita: ${message}`);
     }
   };
 
@@ -345,7 +405,12 @@ export default function App() {
     : `${(visiblePages[0] ?? 0) + 1}`;
 
   return (
-    <main className={darkMode ? "app-shell dark" : "app-shell light"}>
+    <main className={[
+      "app-shell",
+      darkMode ? "dark" : "light",
+      selectedBook ? "reading" : "",
+      selectedBook && !libraryOpen ? "library-hidden" : "",
+    ].filter(Boolean).join(" ")}>
       <aside className="sidebar">
         <div className="brand">
           <img className="brand-mark" src="/brand/virgola-mark.svg" alt="" />
@@ -364,7 +429,7 @@ export default function App() {
         <div className="book-list">
           {books.map((book) => (
             <button className={selectedBook?.id === book.id ? "book-item active" : "book-item"}
-              key={book.id} onClick={() => setSelectedBook(book)} title={book.original_name}
+              key={book.id} onClick={() => { setSelectedBook(book); setLibraryOpen(false); }} title={book.original_name}
               aria-current={selectedBook?.id === book.id ? "page" : undefined}>
               <span className="book-cover"><Icon name="autoStories" size={22} /><span>PDF</span></span>
               <span className="book-meta"><strong>{book.title}</strong><small>{formatSize(book.size_bytes)}</small></span>
@@ -381,9 +446,22 @@ export default function App() {
 
       <section className="workspace">
         <header className="topbar">
-          <div className="breadcrumbs">
-            <span>Libreria</span><span className="crumb-separator">/</span>
-            <strong>{selectedBook?.title ?? "Reader"}</strong>
+          <div className="topbar-leading">
+            {selectedBook && (
+              <button
+                className="library-toggle"
+                onClick={() => setLibraryOpen((open) => !open)}
+                aria-expanded={libraryOpen}
+                aria-label={libraryOpen ? "Nascondi la libreria" : "Mostra la libreria"}
+                title={libraryOpen ? "Nascondi la libreria" : "Mostra la libreria"}
+              >
+                <Icon name="autoStories" size={19} />
+                <span>Libreria</span>
+              </button>
+            )}
+            <div className="breadcrumbs">
+              <strong>{selectedBook?.title ?? "Reader"}</strong>
+            </div>
           </div>
           <div className="topbar-actions">
             <span className="local-label"><i /><span>Salvato in locale</span></span>

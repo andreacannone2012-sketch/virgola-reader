@@ -64,7 +64,243 @@ export default function App() {
       if (width) setStageWidth(width);
     });
     observer.observe(element);
-    return (
+    return () => observer.disconnect();
+  }, [pdf]);
+
+  useEffect(() => {
+    if (!selectedBook) {
+      setPdf(null);
+      setNumPages(0);
+      setAnnotations([]);
+      setReadingStateLoaded(false);
+      return;
+    }
+
+    let disposed = false;
+    setLoading(true);
+    setStatus("");
+    setReadingStateLoaded(false);
+    setPdf(null);
+    setAnnotations([]);
+    setActivePage(0);
+    setZoom(1);
+
+    const task = getDocument({
+      url: `/api/books/${selectedBook.id}/file`,
+      cMapUrl: "/pdfjs/cmaps/",
+      cMapPacked: true,
+      standardFontDataUrl: "/pdfjs/standard_fonts/",
+      wasmUrl: "/pdfjs/wasm/",
+      iccUrl: "/pdfjs/iccs/",
+      useWorkerFetch: true,
+    });
+    loadingTaskRef.current = task;
+    task.promise.then(async (loadedPdf) => {
+      if (disposed) {
+        await task.destroy();
+        return;
+      }
+      setPdf(loadedPdf);
+      setNumPages(loadedPdf.numPages);
+      setLoading(false);
+      const firstPage = await loadedPdf.getPage(1);
+      if (!disposed) setPageUnitWidth(firstPage.getViewport({ scale: 1 }).width);
+    }).catch((error: unknown) => {
+      if (!disposed) {
+        setLoading(false);
+        setStatus(error instanceof Error ? error.message : "Impossibile aprire il PDF");
+      }
+    });
+
+    fetch(`/api/books/${selectedBook.id}/reading-state`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Impossibile caricare la posizione di lettura");
+        return await response.json() as { page_index: number; zoom: number; layout: "auto" | "single" | "double" };
+      })
+      .then((state) => {
+        if (!disposed) {
+          setLayout(state.layout);
+          setZoom(state.zoom);
+          setActivePage(state.layout === "double" && state.page_index > 0 && state.page_index % 2 === 0
+            ? state.page_index - 1
+            : state.page_index);
+          setReadingStateLoaded(true);
+        }
+      })
+      .catch((error: unknown) => {
+        if (!disposed) {
+          setReadingStateLoaded(true);
+          setStatus(error instanceof Error ? error.message : "Errore nel caricamento della posizione di lettura");
+        }
+      });
+
+    fetch(`/api/books/${selectedBook.id}/annotations`)
+      .then(async (response) => {
+        if (!response.ok) throw new Error("Impossibile caricare le annotazioni");
+        return (await response.json()) as Annotation[];
+      })
+      .then((items) => {
+        if (!disposed) setAnnotations(items);
+      })
+      .catch((error: unknown) => {
+        if (!disposed) setStatus(error instanceof Error ? error.message : "Errore nel caricamento delle annotazioni");
+      });
+
+    return () => {
+      disposed = true;
+      if (loadingTaskRef.current === task) loadingTaskRef.current = null;
+      void task.destroy();
+    };
+  }, [selectedBook?.id]);
+
+  useEffect(() => {
+    if (!selectedBook || !pdf || !readingStateLoaded) return;
+    const timeout = window.setTimeout(() => {
+      void fetch(`/api/books/${selectedBook.id}/reading-state`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ page_index: activePage, zoom, layout }),
+      }).catch((error: unknown) => {
+        console.warn("Posizione di lettura non salvata", error);
+      });
+    }, 350);
+    return () => window.clearTimeout(timeout);
+  }, [selectedBook?.id, pdf, readingStateLoaded, activePage, zoom, layout]);
+
+  const isDoubleLayout = layout === "double" || (layout === "auto" && stageWidth >= pageUnitWidth * 2 + 64);
+
+  const visiblePages = useMemo(() => {
+    if (!numPages) return [];
+    if (!isDoubleLayout || activePage === 0) return [activePage];
+    const first = activePage % 2 === 1 ? activePage : activePage - 1;
+    return [first, first + 1].filter((pageIndex) => pageIndex < numPages);
+  }, [activePage, isDoubleLayout, numPages]);
+
+  useEffect(() => {
+    if (isDoubleLayout && activePage > 0 && activePage % 2 === 0) {
+      setActivePage(activePage - 1);
+    }
+  }, [isDoubleLayout, activePage]);
+
+  const doubleSpread = isDoubleLayout && activePage > 0;
+  const canGoNext = isDoubleLayout
+    ? (activePage === 0 ? numPages > 1 : activePage + 2 < numPages)
+    : activePage < numPages - 1;
+  const fitScale = Math.min(
+    stageWidth / (pageUnitWidth * (doubleSpread ? 2 : 1) + (doubleSpread ? 28 : 0)),
+    1.7,
+  );
+  const renderScale = Math.max(0.25, fitScale * zoom);
+
+  const normalizePage = (pageIndex: number) => {
+    const bounded = Math.min(Math.max(0, pageIndex), Math.max(0, numPages - 1));
+    if (isDoubleLayout && bounded > 0) return bounded % 2 === 1 ? bounded : bounded - 1;
+    return bounded;
+  };
+
+  const goToPage = (pageIndex: number) => {
+    setActivePage(normalizePage(pageIndex));
+    stageRef.current?.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const goNext = () => {
+    if (activePage === 0 && isDoubleLayout) goToPage(1);
+    else goToPage(activePage + (isDoubleLayout ? 2 : 1));
+  };
+
+  const goPrevious = () => {
+    if (isDoubleLayout && activePage <= 1) goToPage(0);
+    else goToPage(activePage - (isDoubleLayout ? 2 : 1));
+  };
+
+  const handleUpload = async (file?: File) => {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".pdf")) {
+      setStatus("Scegli un file PDF.");
+      return;
+    }
+    setLoading(true);
+    setStatus("Importazione del libro…");
+    const formData = new FormData();
+    formData.append("file", file);
+    try {
+      const response = await fetch("/api/books", { method: "POST", body: formData });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.detail ?? "Importazione non riuscita");
+      await refreshBooks();
+      setStatus(result.duplicate ? "Questo PDF è già presente nella libreria." : "Libro aggiunto alla libreria.");
+      setSelectedBook(result as Book);
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Importazione non riuscita");
+    } finally {
+      setLoading(false);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const saveAnnotation = async (draft: AnnotationDraft) => {
+    if (!selectedBook) return;
+    try {
+      const response = await fetch(
+        `/api/books/${selectedBook.id}/annotations/${draft.id}`,
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            page_index: draft.page_index,
+            kind: draft.kind,
+            payload: draft.payload,
+            style: draft.style,
+          }),
+        },
+      );
+      const saved = await response.json();
+      if (!response.ok) throw new Error(saved.detail ?? "Salvataggio annotazione non riuscito");
+      setAnnotations((current) => [...current.filter((item) => item.id !== saved.id), saved as Annotation]);
+      setStatus("Annotazione salvata");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Errore nel salvataggio");
+    }
+  };
+
+  const deleteAnnotation = async (annotationId: string) => {
+    if (!selectedBook) return;
+    try {
+      const response = await fetch(
+        `/api/books/${selectedBook.id}/annotations/${annotationId}`,
+        { method: "DELETE" },
+      );
+      if (!response.ok) throw new Error("Non è stato possibile rimuovere l'annotazione");
+      setAnnotations((current) => current.filter((item) => item.id !== annotationId));
+      setStatus("Annotazione rimossa da questo Reader. Il dato resta recuperabile nel registro locale.");
+    } catch (error) {
+      setStatus(error instanceof Error ? error.message : "Errore durante l'eliminazione");
+    }
+  };
+
+  const searchCurrentPage = async () => {
+    if (!pdf || !searchText.trim()) {
+      setSearchCount(null);
+      return;
+    }
+    try {
+      const page = await pdf.getPage(activePage + 1);
+      const content = await page.getTextContent();
+      const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
+      const escaped = searchText.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const matches = text.match(new RegExp(escaped, "gi"));
+      setSearchCount(matches?.length ?? 0);
+    } catch {
+      setSearchCount(null);
+      setStatus("Ricerca non disponibile per questa pagina.");
+    }
+  };
+
+  const activePageLabel = visiblePages.length > 1
+    ? `${visiblePages[0] + 1}–${visiblePages[visiblePages.length - 1] + 1}`
+    : `${(visiblePages[0] ?? 0) + 1}`;
+
+  return (
     <main className={darkMode ? "app-shell dark" : "app-shell light"}>
       <aside className="sidebar">
         <div className="brand">

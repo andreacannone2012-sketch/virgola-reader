@@ -293,8 +293,20 @@ export default function App() {
         const currentPage = await pdf.getPage(activePage + 1);
         const content = await currentPage.getTextContent();
         const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
-        const escaped = searchSubmitted.trim().replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&");
-        const matches = text.match(new RegExp(escaped, "gi"));
+        const query = searchSubmitted.trim().toLocaleLowerCase();
+        let count = 0;
+        for (const item of content.items) {
+          if (!("str" in item)) continue;
+          const value = item.str.toLocaleLowerCase();
+          let offset = 0;
+          while (offset < value.length) {
+            const match = value.indexOf(query, offset);
+            if (match < 0) break;
+            count += 1;
+            offset = match + Math.max(1, query.length);
+          }
+        }
+        if (!cancelled) setSearchCount(count);
         if (!cancelled) setSearchCount(matches?.length ?? 0);
       } catch {
         if (!cancelled) {

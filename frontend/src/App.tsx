@@ -292,7 +292,6 @@ export default function App() {
       try {
         const currentPage = await pdf.getPage(activePage + 1);
         const content = await currentPage.getTextContent();
-        const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
         const query = searchSubmitted.trim().toLocaleLowerCase();
         let count = 0;
         for (const item of content.items) {
@@ -307,7 +306,6 @@ export default function App() {
           }
         }
         if (!cancelled) setSearchCount(count);
-        if (!cancelled) setSearchCount(matches?.length ?? 0);
       } catch {
         if (!cancelled) {
           setSearchCount(null);

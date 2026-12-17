@@ -77,7 +77,10 @@ function drawPath(
   context.moveTo(startX, startY);
 
   if (points.length === 1) {
-    context.lineTo(startX + 0.01, startY + 0.01);
+    context.arc(startX, startY, Math.max(0.7, context.lineWidth / 2), 0, Math.PI * 2);
+    context.fillStyle = context.strokeStyle;
+    context.fill();
+    return;
   } else if (points.length === 2) {
     context.lineTo(points[1].x * width, points[1].y * height);
   } else {
@@ -378,7 +381,7 @@ export default function PdfPage({
     const draft = draftRef.current;
     if (draft) {
       context.save();
-      context.strokeStyle = draft.kind === "highlight" ? "#f2cd55" : inkColor;
+      context.strokeStyle = inkColor;
       context.globalAlpha = draft.kind === "highlight" ? 0.32 : 1;
       context.lineWidth = (draft.kind === "highlight" ? 16 : 3) * pageSize.width / 700;
       context.lineCap = "round";
@@ -548,7 +551,7 @@ export default function PdfPage({
       kind: draft.kind,
       payload: { points: draft.points },
       style: draft.kind === "highlight"
-        ? { color: "#f2cd55", width: 18, opacity: 0.3 }
+        ? { color: inkColor, width: 18, opacity: 0.3 }
         : { color: inkColor, width: 3, opacity: 1 },
     });
   };

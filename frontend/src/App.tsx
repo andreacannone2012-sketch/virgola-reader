@@ -450,10 +450,6 @@ export default function App() {
     setPendingExternalUrl(null);
   };
 
-  const activePageLabel = visiblePages.length > 1
-    ? `${visiblePages[0] + 1}–${visiblePages[visiblePages.length - 1] + 1}`
-    : `${(visiblePages[0] ?? 0) + 1}`;
-
   return (
     <main className={[
       "app-shell",

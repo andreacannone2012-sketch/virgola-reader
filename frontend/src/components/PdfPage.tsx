@@ -11,6 +11,9 @@ type Props = {
   annotations: Annotation[];
   tool: ReaderTool;
   inkColor: string;
+  searchTerm: string;
+  onRequestText: (pageIndex: number, point: NormalizedPoint) => void;
+  onExternalLink: (url: string) => void;
   onCreate: (annotation: Omit<Annotation, "created_at" | "updated_at" | "origin_device_id" | "revision" | "deleted_at" | "deletion_scope" | "user_confirmed">) => void;
   onDelete: (annotationId: string) => void;
   onNavigate: (pageIndex: number) => void;
@@ -79,6 +82,29 @@ function drawPath(
   context.stroke();
 }
 
+function distanceToSegment(point: NormalizedPoint, start: NormalizedPoint, end: NormalizedPoint) {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const lengthSquared = dx * dx + dy * dy;
+  if (lengthSquared === 0) return Math.hypot(point.x - start.x, point.y - start.y);
+  const t = Math.max(0, Math.min(1, ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared));
+  return Math.hypot(point.x - (start.x + t * dx), point.y - (start.y + t * dy));
+}
+
+function annotationTouchesPoint(annotation: Annotation, point: NormalizedPoint) {
+  if (annotation.kind === "text") {
+    return Math.hypot(Number(annotation.payload.x ?? 0) - point.x, Number(annotation.payload.y ?? 0) - point.y) < 0.055;
+  }
+  const raw = annotation.payload.points;
+  if (!Array.isArray(raw) || raw.length === 0) return false;
+  const points = raw as NormalizedPoint[];
+  if (points.length === 1) return Math.hypot(points[0].x - point.x, points[0].y - point.y) < 0.025;
+  for (let index = 1; index < points.length; index += 1) {
+    if (distanceToSegment(point, points[index - 1], points[index]) < 0.018) return true;
+  }
+  return false;
+}
+
 export default function PdfPage({
   document,
   bookId,
@@ -87,12 +113,17 @@ export default function PdfPage({
   annotations,
   tool,
   inkColor,
+  searchTerm,
+  onRequestText,
+  onExternalLink,
   onCreate,
   onDelete,
   onNavigate,
 }: Props) {
   const pageCanvasRef = useRef<HTMLCanvasElement>(null);
+  const searchCanvasRef = useRef<HTMLCanvasElement>(null);
   const annotationCanvasRef = useRef<HTMLCanvasElement>(null);
+  const erasedIdsRef = useRef<Set<string>>(new Set());
   const draftRef = useRef<DraftStroke | null>(null);
   const [page, setPage] = useState<PDFPageProxy | null>(null);
   const [pageSize, setPageSize] = useState<PageSize | null>(null);
@@ -208,6 +239,61 @@ export default function PdfPage({
     };
   }, [page, bookId, pageIndex, zoom]);
 
+  useEffect(() => {
+    const canvas = searchCanvasRef.current;
+    if (!canvas || !pageSize) return;
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(1, Math.ceil(pageSize.width * ratio));
+    const height = Math.max(1, Math.ceil(pageSize.height * ratio));
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+    }
+    canvas.style.width = `${pageSize.width}px`;
+    canvas.style.height = `${pageSize.height}px`;
+    const context = canvas.getContext("2d");
+    if (!context) return;
+    context.setTransform(ratio, 0, 0, ratio, 0, 0);
+    context.clearRect(0, 0, pageSize.width, pageSize.height);
+    if (!page || !searchTerm.trim()) return;
+
+    let cancelled = false;
+    const highlight = async () => {
+      try {
+        const content = await page.getTextContent();
+        if (cancelled) return;
+        const viewport = page.getViewport({ scale: zoom });
+        const query = searchTerm.trim().toLocaleLowerCase();
+        context.fillStyle = "rgba(255, 202, 38, 0.38)";
+        context.strokeStyle = "rgba(154, 111, 0, 0.34)";
+        context.lineWidth = 1;
+        for (const item of content.items) {
+          if (!("str" in item) || !item.str || !item.transform?.length) continue;
+          const value = item.str.toLocaleLowerCase();
+          const itemWidth = item.width * zoom;
+          const fontHeight = Math.max(7, Math.hypot(item.transform[2], item.transform[3]) * zoom);
+          const origin = viewport.convertToViewportPoint(item.transform[4], item.transform[5]);
+          let from = 0;
+          while (from < value.length) {
+            const match = value.indexOf(query, from);
+            if (match < 0) break;
+            const left = origin[0] + itemWidth * match / value.length;
+            const top = origin[1] - fontHeight * 0.92;
+            const matchWidth = Math.max(3, itemWidth * query.length / value.length);
+            const matchHeight = fontHeight * 1.15;
+            context.fillRect(left, top, matchWidth, matchHeight);
+            context.strokeRect(left, top, matchWidth, matchHeight);
+            from = match + Math.max(1, query.length);
+          }
+        }
+      } catch (error) {
+        if (!cancelled) console.warn("Impossibile evidenziare i risultati della ricerca", error);
+      }
+    };
+    void highlight();
+    return () => { cancelled = true; };
+  }, [page, pageSize, zoom, searchTerm]);
+
   const redrawAnnotations = useCallback(() => {
     const canvas = annotationCanvasRef.current;
     if (!canvas || !pageSize) return;
@@ -299,7 +385,7 @@ export default function PdfPage({
       try {
         const url = new URL(link.url);
         if (["http:", "https:", "mailto:"].includes(url.protocol)) {
-          window.open(url.toString(), "_blank", "noopener,noreferrer");
+          onExternalLink(url.toString());
           return;
         }
       } catch {
@@ -332,6 +418,16 @@ export default function PdfPage({
     };
   };
 
+  const eraseAt = (point: NormalizedPoint) => {
+    for (const annotation of annotations) {
+      if (erasedIdsRef.current.has(annotation.id)) continue;
+      if (annotationTouchesPoint(annotation, point)) {
+        erasedIdsRef.current.add(annotation.id);
+        onDelete(annotation.id);
+      }
+    }
+  };
+
   const handlePointerDown = (event: ReactPointerEvent<HTMLCanvasElement>) => {
     if (tool === "hand" || tool === "link" || !pageSize) return;
     event.preventDefault();
@@ -339,33 +435,13 @@ export default function PdfPage({
     const point = normalizedPoint(event);
 
     if (tool === "eraser") {
-      const candidates = annotations.filter((annotation) => {
-        if (annotation.kind === "text") {
-          const dx = Number(annotation.payload.x ?? 0) - point.x;
-          const dy = Number(annotation.payload.y ?? 0) - point.y;
-          return Math.hypot(dx, dy) < 0.055;
-        }
-        const points = annotation.payload.points;
-        return Array.isArray(points) && points.some((rawPoint) => {
-          const p = rawPoint as NormalizedPoint;
-          return Math.hypot(p.x - point.x, p.y - point.y) < 0.025;
-        });
-      });
-      if (candidates[0]) onDelete(candidates[0].id);
+      erasedIdsRef.current.clear();
+      eraseAt(point);
       return;
     }
 
     if (tool === "text") {
-      const text = window.prompt("Testo da aggiungere alla pagina");
-      if (!text?.trim()) return;
-      onCreate({
-        id: crypto.randomUUID(),
-        book_id: bookId,
-        page_index: pageIndex,
-        kind: "text",
-        payload: { text: text.trim(), x: point.x, y: point.y },
-        style: { color: inkColor, width: 18, opacity: 1 },
-      });
+      onRequestText(pageIndex, point);
       return;
     }
 
@@ -377,13 +453,19 @@ export default function PdfPage({
   };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLCanvasElement>) => {
+    if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    if (tool === "eraser") {
+      eraseAt(normalizedPoint(event));
+      return;
+    }
     const draft = draftRef.current;
-    if (!draft || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
+    if (!draft) return;
     draft.points.push(normalizedPoint(event));
     redrawAnnotations();
   };
 
   const finishStroke = () => {
+    if (tool === "eraser") erasedIdsRef.current.clear();
     const draft = draftRef.current;
     if (!draft) return;
     draftRef.current = null;
@@ -407,7 +489,7 @@ export default function PdfPage({
   return (
     <div className="pdf-page-wrap" style={pageStyle}>
       <canvas ref={pageCanvasRef} className="pdf-page-canvas" />
-      {tool === "link" && (
+      {(tool === "link" || tool === "hand") && (
         <div className="pdf-link-layer">
           {visibleLinks.map(({ key, left, top, width, height, link }) => (
             <button
@@ -422,6 +504,7 @@ export default function PdfPage({
           ))}
         </div>
       )}
+      <canvas ref={searchCanvasRef} className="search-highlight-canvas" aria-hidden="true" />
       {pageSize && (
         <canvas
           ref={annotationCanvasRef}

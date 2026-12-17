@@ -5,7 +5,7 @@ import pdfRendererUrl from "pdfjs-dist/build/pdf.renderer.mjs?url";
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from "pdfjs-dist";
 import PdfPage from "./components/PdfPage";
 import Icon from "./components/Icon";
-import type { Annotation, Book, ReaderTool } from "./types";
+import type { Annotation, Book, NormalizedPoint, ReaderTool } from "./types";
 
 type AnnotationDraft = Omit<Annotation, "created_at" | "updated_at" | "origin_device_id" | "revision" | "deleted_at" | "deletion_scope" | "user_confirmed">;
 
@@ -36,6 +36,10 @@ export default function App() {
   const [status, setStatus] = useState("");
   const [loading, setLoading] = useState(false);
   const [searchCount, setSearchCount] = useState<number | null>(null);
+  const [searchSubmitted, setSearchSubmitted] = useState("");
+  const [pendingText, setPendingText] = useState<{ pageIndex: number; point: NormalizedPoint } | null>(null);
+  const [textDraft, setTextDraft] = useState("");
+  const [pendingExternalUrl, setPendingExternalUrl] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const pageInputRef = useRef<HTMLInputElement>(null);
@@ -278,22 +282,52 @@ export default function App() {
     }
   };
 
-  const searchCurrentPage = async () => {
-    if (!pdf || !searchText.trim()) {
+  useEffect(() => {
+    if (!pdf || !searchSubmitted.trim()) {
       setSearchCount(null);
       return;
     }
-    try {
-      const page = await pdf.getPage(activePage + 1);
-      const content = await page.getTextContent();
-      const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
-      const escaped = searchText.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const matches = text.match(new RegExp(escaped, "gi"));
-      setSearchCount(matches?.length ?? 0);
-    } catch {
-      setSearchCount(null);
-      setStatus("Ricerca non disponibile per questa pagina.");
-    }
+    let cancelled = false;
+    const runSearch = async () => {
+      try {
+        const currentPage = await pdf.getPage(activePage + 1);
+        const content = await currentPage.getTextContent();
+        const text = content.items.map((item) => ("str" in item ? item.str : "")).join(" ");
+        const escaped = searchSubmitted.trim().replace(/[.*+?^${}()|[\\]\\\\]/g, "\\$&");
+        const matches = text.match(new RegExp(escaped, "gi"));
+        if (!cancelled) setSearchCount(matches?.length ?? 0);
+      } catch {
+        if (!cancelled) {
+          setSearchCount(null);
+          setStatus("Ricerca non disponibile per questa pagina.");
+        }
+      }
+    };
+    void runSearch();
+    return () => { cancelled = true; };
+  }, [pdf, activePage, searchSubmitted]);
+
+  const searchCurrentPage = () => setSearchSubmitted(searchText.trim());
+
+  const submitPendingText = () => {
+    const value = textDraft.trim();
+    if (!pendingText || !selectedBook || !value) return;
+    void saveAnnotation({
+      id: crypto.randomUUID(),
+      book_id: selectedBook.id,
+      page_index: pendingText.pageIndex,
+      kind: "text",
+      payload: { text: value, x: pendingText.point.x, y: pendingText.point.y },
+      style: { color: inkColor, width: 18, opacity: 1 },
+    });
+    setPendingText(null);
+    setTextDraft("");
+  };
+
+  const confirmExternalLink = () => {
+    if (!pendingExternalUrl) return;
+    window.open(pendingExternalUrl, "_blank", "noopener,noreferrer");
+    setPendingExternalUrl(null);
   };
 
   const activePageLabel = visiblePages.length > 1
@@ -368,32 +402,63 @@ export default function App() {
         {selectedBook && (
           <>
             <div className="reader-toolbar">
-              <div className="tool-group">
-                <button className={tool === "hand" ? "tool active" : "tool"} onClick={() => setTool("hand")} title="Mano: navigazione" aria-label="Mano: navigazione"><Icon name="panTool" size={20} /></button>
-                <button className={tool === "link" ? "tool active" : "tool"} onClick={() => setTool("link")} title="Link: apri collegamenti PDF" aria-label="Apri collegamenti PDF"><Icon name="link" size={20} /></button>
-                <button className={tool === "pen" ? "tool active" : "tool"} onClick={() => setTool("pen")} title="Penna" aria-label="Penna"><Icon name="pen" size={20} /></button>
-                <button className={tool === "highlighter" ? "tool active" : "tool"} onClick={() => setTool("highlighter")} title="Evidenziatore" aria-label="Evidenziatore"><Icon name="highlighter" size={20} /></button>
-                <button className={tool === "text" ? "tool active" : "tool"} onClick={() => setTool("text")} title="Testo" aria-label="Testo"><Icon name="textFields" size={20} /></button>
-                <button className={tool === "eraser" ? "tool active" : "tool"} onClick={() => setTool("eraser")} title="Gomma" aria-label="Gomma"><Icon name="eraser" size={20} /></button>
+              <div className="palette-surface">
+                <div className="tool-group">
+                  <button className={tool === "hand" ? "tool active" : "tool"}
+                    onClick={() => setTool("hand")} title="Mano / Link" aria-label="Mano / Link">
+                    <Icon name="panTool" size={22} />
+                  </button>
+                </div>
                 <span className="toolbar-divider" />
-                <label className="color-picker" title="Colore penna">
+                <div className="tool-group">
+                  <button className={tool === "pen" ? "tool active" : "tool"}
+                    onClick={() => setTool("pen")} title="Penna" aria-label="Penna">
+                    <Icon name="pen" size={22} />
+                  </button>
+                  <button className={tool === "highlighter" ? "tool active" : "tool"}
+                    onClick={() => setTool("highlighter")} title="Evidenziatore" aria-label="Evidenziatore">
+                    <Icon name="highlighter" size={22} />
+                  </button>
+                  <button className={tool === "text" ? "tool active" : "tool"}
+                    onClick={() => setTool("text")} title="Testo" aria-label="Testo">
+                    <Icon name="textFields" size={22} />
+                  </button>
+                  <button className={tool === "eraser" ? "tool active" : "tool"}
+                    onClick={() => setTool("eraser")} title="Gomma" aria-label="Gomma">
+                    <Icon name="eraser" size={22} />
+                  </button>
+                </div>
+                <span className="toolbar-divider" />
+                <label className="color-picker" title="Colore dello strumento">
                   <input type="color" value={inkColor} onChange={(event) => setInkColor(event.target.value)} />
                   <span style={{ background: inkColor }} />
                 </label>
               </div>
 
-              <div className="tool-group right-tools">
+              <div className="reader-actions">
                 <div className="search-box">
-                  <Icon name="search" size={18} />
-                  <input value={searchText} onChange={(event) => setSearchText(event.target.value)}
-                    onKeyDown={(event) => { if (event.key === "Enter") void searchCurrentPage(); }}
-                    placeholder="Cerca in questa pagina" aria-label="Cerca nel testo della pagina corrente" />
-                  {searchCount !== null && <small>{searchCount}</small>}
+                  <Icon name="search" size={20} />
+                  <input value={searchText}
+                    onChange={(event) => setSearchText(event.target.value)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") void searchCurrentPage();
+                      if (event.key === "Escape") { setSearchText(""); setSearchSubmitted(""); }
+                    }}
+                    placeholder="Cerca in questa pagina"
+                    aria-label="Cerca nella pagina corrente" />
+                  {searchCount !== null && <span className="search-count">{searchCount}</span>}
+                  <button className="search-submit" onClick={searchCurrentPage} title="Cerca nella pagina" aria-label="Cerca nella pagina">
+                    <Icon name="chevronRight" size={18} />
+                  </button>
                 </div>
-                <div className="layout-switcher" aria-label="Layout delle pagine">
-                  <button className={layout === "auto" ? "layout-button active" : "layout-button"} onClick={() => setLayout("auto")} title="Layout automatico" aria-label="Layout automatico"><span className="layout-auto-label">A</span></button>
-                  <button className={layout === "single" ? "layout-button active" : "layout-button"} onClick={() => setLayout("single")} title="Pagina singola" aria-label="Pagina singola"><Icon name="pages" size={19} /></button>
-                  <button className={layout === "double" ? "layout-button active" : "layout-button"} onClick={() => { setLayout("double"); setActivePage((page) => page === 0 ? 0 : page % 2 === 1 ? page : page - 1); }} title="Doppia pagina" aria-label="Doppia pagina"><Icon name="agenda" size={19} /></button>
+                <div className="layout-switcher" role="group" aria-label="Layout delle pagine">
+                  <button className={layout === "auto" ? "layout-button active" : "layout-button"}
+                    onClick={() => setLayout("auto")} aria-pressed={layout === "auto"}>Auto</button>
+                  <button className={layout === "single" ? "layout-button active" : "layout-button"}
+                    onClick={() => setLayout("single")} aria-pressed={layout === "single"}>1 pagina</button>
+                  <button className={layout === "double" ? "layout-button active" : "layout-button"}
+                    onClick={() => { setLayout("double"); setActivePage((page) => page === 0 ? 0 : page % 2 === 1 ? page : page - 1); }}
+                    aria-pressed={layout === "double"}>2 pagine</button>
                 </div>
               </div>
             </div>
@@ -422,8 +487,12 @@ export default function App() {
                     {visiblePages.map((pageIndex) => (
                       <PdfPage key={`${selectedBook.id}-${pageIndex}`} document={pdf} bookId={selectedBook.id}
                         pageIndex={pageIndex} zoom={renderScale} annotations={annotations} tool={tool} inkColor={inkColor}
+                        searchTerm={pageIndex === activePage ? searchSubmitted : ""}
                         onCreate={(annotation) => void saveAnnotation(annotation)}
-                        onDelete={(annotationId) => void deleteAnnotation(annotationId)} onNavigate={goToPage} />
+                        onDelete={(annotationId) => void deleteAnnotation(annotationId)}
+                        onNavigate={goToPage}
+                        onRequestText={(targetPage, point) => { setPendingText({ pageIndex: targetPage, point }); setTextDraft(""); }}
+                        onExternalLink={setPendingExternalUrl} />
                     ))}
                   </div>
                 )}
@@ -434,13 +503,52 @@ export default function App() {
                 <span>Pagina {activePageLabel} di {numPages}</span>
                 <div className="zoom-controls">
                   <button onClick={() => setZoom((value) => Math.max(0.4, Number((value - 0.1).toFixed(2))))} title="Riduci zoom" aria-label="Riduci zoom"><Icon name="zoomOut" size={18} /></button>
-                  <button className="zoom-value" onClick={() => setZoom(1)} title="Adatta alla pagina">{Math.round(zoom * 100)}%</button>
+                  <button className="zoom-value" onClick={() => setZoom(1)} title="Adatta alla pagina">{Math.round(renderScale * 100)}%</button>
                   <button onClick={() => setZoom((value) => Math.min(4, Number((value + 0.1).toFixed(2))))} title="Aumenta zoom" aria-label="Aumenta zoom"><Icon name="zoomIn" size={18} /></button>
                 </div>
                 <span>{tool === "hand" ? "Mano" : tool === "link" ? "Collegamenti PDF" : "Strumento: " + tool}</span>
               </footer>
             </div>
           </>
+        )}
+
+        {pendingText && (
+          <div className="dialog-scrim" onMouseDown={() => setPendingText(null)}>
+            <section className="m3-dialog" role="dialog" aria-modal="true" aria-labelledby="text-dialog-title"
+              onMouseDown={(event) => event.stopPropagation()}>
+              <div className="dialog-heading">
+                <span className="dialog-eyebrow">ANNOTAZIONE · PAGINA {pendingText.pageIndex + 1}</span>
+                <h2 id="text-dialog-title">Inserisci testo</h2>
+                <p>Il testo verrà aggiunto nel punto che hai toccato.</p>
+              </div>
+              <textarea className="dialog-textarea" value={textDraft} autoFocus rows={3}
+                placeholder="Scrivi un appunto…"
+                onChange={(event) => setTextDraft(event.target.value)}
+                onKeyDown={(event) => { if ((event.ctrlKey || event.metaKey) && event.key === "Enter") submitPendingText(); }} />
+              <div className="dialog-actions">
+                <button className="text-button" onClick={() => setPendingText(null)}>Annulla</button>
+                <button className="filled-button" disabled={!textDraft.trim()} onClick={submitPendingText}>Inserisci</button>
+              </div>
+            </section>
+          </div>
+        )}
+
+        {pendingExternalUrl && (
+          <div className="dialog-scrim" onMouseDown={() => setPendingExternalUrl(null)}>
+            <section className="m3-dialog" role="alertdialog" aria-modal="true" aria-labelledby="external-dialog-title"
+              onMouseDown={(event) => event.stopPropagation()}>
+              <div className="dialog-heading">
+                <span className="dialog-eyebrow">COLLEGAMENTO ESTERNO</span>
+                <h2 id="external-dialog-title">Aprire questo link?</h2>
+                <p className="external-url">{pendingExternalUrl}</p>
+                <p>Il collegamento verrà aperto in una nuova scheda del browser.</p>
+              </div>
+              <div className="dialog-actions">
+                <button className="text-button" onClick={() => setPendingExternalUrl(null)}>Annulla</button>
+                <button className="filled-button" onClick={confirmExternalLink}>Apri collegamento</button>
+              </div>
+            </section>
+          </div>
         )}
 
         {status && <div className="status-toast" role="status">{status}</div>}
